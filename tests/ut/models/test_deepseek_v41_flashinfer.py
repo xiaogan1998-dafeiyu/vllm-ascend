@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import os
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -95,14 +96,16 @@ class TestFlashInferSelection(TestCase):
             cache_dir: Path
 
         class Kernel:
-            fn = staticmethod(lambda: None)
+            compile: Callable[..., Path]
             kind = "kernel"
             options = {"core_ratio": 2}
             decorator_location = object()
 
-        kernel = Kernel()
-        foreign = Kernel()
-        foreign.fn = SimpleNamespace(__module__="other_operator")
+            def __init__(self, module: str):
+                self.fn = Mock(__module__=module)
+
+        kernel = Kernel(__name__)
+        foreign = Kernel("other_operator")
         kernels = SimpleNamespace(__name__=__name__, local=kernel, foreign=foreign)
         runtime._guard_mla_kernels(kernels, Kernel)
         self.assertFalse(hasattr(foreign, "compile"))
