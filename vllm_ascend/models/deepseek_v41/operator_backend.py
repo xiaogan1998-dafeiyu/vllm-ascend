@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Select the paired cache writer and attention reader for DeepSeek V4.1."""
+
+from dataclasses import dataclass
+from typing import ClassVar, Protocol
+
+import torch
+from vllm.config import VllmConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+from .cache_config import DSV41PackedKVFormat
+
+
+@dataclass(frozen=True)
+class BackendCapabilities:
+    """Operators supplied by a V4.1 backend, independent of the installed wheel."""
+
+    mla: bool = False
+    prolog: bool = False
+    epilogue: bool = False
+    qli: bool = False
+    qsli: bool = False
+    compressor: bool = False
+    mega_compressor: bool = False
+
+
+class DSV41PackedCacheOps(Protocol):
+    """Cache operations shared with the existing device adaptor."""
+
+    @staticmethod
+    def write_attention_cache(
+        cache: torch.Tensor, flat_slots: torch.Tensor, values: torch.Tensor, *, kind: str
+    ) -> None: ...
+
+    def qsmla(
+        self,
+        q,
+        ori_kv,
+        cmp_kv,
+        metadata,
+        compressed_indices,
+        *,
+        window_size,
+        sinks,
+        softmax_scale,
+        compressed_lengths=None,
+    ) -> torch.Tensor: ...
+
+
+class DSV41OperatorBackend(DSV41PackedCacheOps, Protocol):
+    """Optional stages return None to keep their existing framework implementation."""
+
+    kv_format: ClassVar[DSV41PackedKVFormat]
+    capabilities: ClassVar[BackendCapabilities]
+
+    def run_sparse_mla(
+        self,
+        q: torch.Tensor,
+        ori_kv: torch.Tensor,
+        cmp_kv: torch.Tensor | None,
+        metadata,
+        compressed_indices: torch.Tensor | None,
+        *,
+        window_size: int,
+        sinks: torch.Tensor,
+        softmax_scale: float,
+        compressed_lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor: ...
+
+    def run_prolog(self, attn, hidden_states, positions, kv_cache, metadata) -> tuple[torch.Tensor, ...] | None:
+        return None
+
+    def run_epilogue(self, attn, attn_out, positions, metadata) -> torch.Tensor | None:
+        return None
+
+    def run_indexer(
+        self, source_cache, query, weights, positions, metadata, *, sparse: bool
+    ) -> tuple[torch.Tensor, ...] | None:
+        return None
+
+    def run_compressor(self, attn, hidden_states, state_metadata) -> tuple[torch.Tensor, ...] | None:
+        return None
+
+
+def uses_flashinfer(config: VllmConfig) -> bool:
+    backend = getattr(getattr(config, "attention_config", None), "backend", None)
+    return backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41
+
+
+def resolve_packed_cache_ops(config: VllmConfig) -> DSV41PackedCacheOps | None:
+    if uses_flashinfer(config):
+        from .flashinfer.mla import FlashInferPackedCacheOps
+
+        return FlashInferPackedCacheOps(config)
+    # Loading device_op during module import can re-enter it through ops.fused_moe.
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    return DeviceOperator.get_dsv41_packed_cache_ops()

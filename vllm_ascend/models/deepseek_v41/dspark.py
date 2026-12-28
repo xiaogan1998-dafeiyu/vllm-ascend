@@ -60,6 +60,7 @@ from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
+from .operator_backend import resolve_packed_cache_ops
 
 
 def _apply_dsv4_rope(
@@ -135,7 +136,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
             impl_cls = get_v41_cp_classes()[1]
         super().__init__(*args, **kwargs)
         self.is_native_flashmla_draft = use_flashmla
-        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.packed_cache_ops = resolve_packed_cache_ops(vllm_config)
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]

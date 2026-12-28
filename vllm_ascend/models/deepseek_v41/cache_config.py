@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import chain, zip_longest
 
 import torch
@@ -47,8 +47,43 @@ STATE_RING_ROWS = 32
 MLA_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 INDEX_FOLD_ROWS = 8
-FLASHMLA_SWA_BYTES = 528
-FLASHMLA_LONG_BYTES = 288
+
+
+@dataclass(frozen=True)
+class DSV41PackedKVFormat:
+    """Physical A5 row layout shared by SWA and compressed long KV."""
+
+    scale_dtype: torch.dtype
+    swa_cache_dtype: str
+
+    @property
+    def swa_bytes(self) -> int:
+        # FP8 values followed by one scale per 32 values.
+        return MLA_HEAD_DIM + (MLA_HEAD_DIM // 32) * self.scale_dtype.itemsize
+
+    @property
+    def long_bytes(self) -> int:
+        # Two FP4 values per byte, followed by one scale per 16 values.
+        return MLA_HEAD_DIM // 2 + (MLA_HEAD_DIM // 16) * self.scale_dtype.itemsize
+
+    @property
+    def row_bytes(self) -> tuple[int, int]:
+        """SWA and compressed row sizes identify the two supported A5 scale formats."""
+        return self.swa_bytes, self.long_bytes
+
+    def validate_peer(self, swa_bytes: int, long_bytes: int) -> None:
+        """Check actual row sizes, independent of backend tags and padded page strides."""
+        if (swa_bytes, long_bytes) != self.row_bytes:
+            raise ValueError(
+                f"DeepSeek V4.1 KV format mismatch: local SWA/long={self.row_bytes}, "
+                f"peer SWA/long={(swa_bytes, long_bytes)}"
+            )
+
+
+BF16_SCALE_KV = DSV41PackedKVFormat(torch.bfloat16, "a5_mxfp8_bf16_scale")
+MX_1B_SCALE_KV = DSV41PackedKVFormat(torch.uint8, "a5_mxfp8_e8m0_scale")
+FLASHMLA_SWA_BYTES = MX_1B_SCALE_KV.swa_bytes
+FLASHMLA_LONG_BYTES = MX_1B_SCALE_KV.long_bytes
 
 # Single-head V4.1 caches in place_deepseek_v41_cache's layer-major pool are
 # byte-identical in LBNHC and LBHNC; keep LBNHC first as the default order.
@@ -61,6 +96,13 @@ SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def resolve_packed_kv_format(vllm_config: VllmConfig) -> DSV41PackedKVFormat:
+    backend = getattr(getattr(vllm_config, "attention_config", None), "backend", None)
+    if backend in (AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41, AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41):
+        return MX_1B_SCALE_KV
+    return BF16_SCALE_KV
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
@@ -106,18 +148,25 @@ def prepare_pool_model_identity(config: VllmConfig) -> None:
 
 
 def make_swa_cache_spec(
-    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
+    *,
+    block_size,
+    window_size,
+    head_size,
+    dtype,
+    cache_dtype,
+    bounded_replay=False,
+    use_flashmla=False,
+    kv_format: DSV41PackedKVFormat = BF16_SCALE_KV,
 ):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
-        # FP8 values followed by one BF16 scale per 32 values.
-        head_size += (head_size // 32) * torch.bfloat16.itemsize
-        dtype = torch.uint8
-        cache_dtype = "a5_mxfp8_bf16_scale"
         if use_flashmla:
-            head_size = FLASHMLA_SWA_BYTES
-            cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
+            kv_format = MX_1B_SCALE_KV
+        head_size = kv_format.swa_bytes
+        dtype = torch.uint8
+        # The native FlashMLA metadata builders reserve their own SWA tag.
+        cache_dtype = "dsv41_flashmla_swa_fp8_e8m0" if use_flashmla else kv_format.swa_cache_dtype
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -131,7 +180,15 @@ def make_swa_cache_spec(
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=False, use_flashmla=False):
+def make_mla_cache_spec(
+    *,
+    block_size,
+    head_size,
+    compress_ratio,
+    int8_long_kv=False,
+    use_flashmla=False,
+    kv_format: DSV41PackedKVFormat = BF16_SCALE_KV,
+):
     if int8_long_kv:
         if uses_a5_packed_cache() or head_size != MLA_HEAD_DIM:
             raise ValueError(f"INT8 long KV requires A2/A3 and head size {MLA_HEAD_DIM}")
@@ -142,13 +199,11 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=F
     elif uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
-        # Two FP4 values per byte, followed by one BF16 scale per 16 values.
-        head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
-        dtype = torch.uint8
-        scale_dtype = torch.bfloat16
         if use_flashmla:
-            head_size = FLASHMLA_LONG_BYTES
-            scale_dtype = torch.uint8
+            kv_format = MX_1B_SCALE_KV
+        head_size = kv_format.long_bytes
+        dtype = torch.uint8
+        scale_dtype = kv_format.scale_dtype
     else:
         dtype = torch.bfloat16
         scale_dtype = torch.int8

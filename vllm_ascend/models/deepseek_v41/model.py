@@ -128,10 +128,13 @@ from vllm_ascend.utils import (
 )
 
 from .cache_config import (
+    BF16_SCALE_KV,
+    DSV41PackedKVFormat,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    resolve_packed_kv_format,
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
@@ -163,6 +166,7 @@ from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
+from .operator_backend import resolve_packed_cache_ops
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
@@ -892,7 +896,18 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
 class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
-    def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, use_flashmla=False):
+    def __init__(
+        self,
+        head_dim,
+        window_size,
+        dtype,
+        prefix,
+        cache_config,
+        bounded_replay=False,
+        *,
+        use_flashmla=False,
+        kv_format: DSV41PackedKVFormat = BF16_SCALE_KV,
+    ):
         block_size = cache_config.block_size
         spec = make_swa_cache_spec(
             block_size=block_size,
@@ -902,6 +917,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
             use_flashmla=use_flashmla,
+            kv_format=kv_format,
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
         self.head_dim = head_dim
@@ -967,6 +983,7 @@ class DeepseekV41SWAAttention(nn.Module):
             cache_config = copy(cache_config)
             cache_config.cache_dtype = "bfloat16"
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, vllm_config.model_config)
+        self.packed_kv_format = resolve_packed_kv_format(vllm_config)
         swa_cache_layer = self.swa_cache_cls(
             head_dim=self.head_dim,
             window_size=self.window_size,
@@ -978,6 +995,7 @@ class DeepseekV41SWAAttention(nn.Module):
             # which rebuilds the spec without the flag, so the feature is a
             # strict addition to the target's group.
             bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
+            kv_format=self.packed_kv_format,
             **({"use_flashmla": True} if use_flashmla else {}),
         )
 
@@ -1071,7 +1089,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.topology = topology
         self.shared_state: DeepseekV41SharedAttentionState | None = None
         self.prefix = prefix
-        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.packed_cache_ops = resolve_packed_cache_ops(vllm_config)
         width = config.head_dim
         self.softmax_scale = width**-0.5
         if role.is_kv_source:
@@ -1084,6 +1102,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     compress_ratio=role.compress_ratio,
                     int8_long_kv=vllm_config.cache_config.cache_dtype == INT8_SWA_BF16,
                     use_flashmla=use_flashmla,
+                    kv_format=self.packed_kv_format,
                 ),
             )
         self.compressor = (

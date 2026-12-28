@@ -1093,7 +1093,15 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # consistency is enabled, so it does not depend on this field.
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        if getattr(att_config, "backend", None) not in (None, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
+        backend = getattr(att_config, "backend", None)
+        if backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41:
+            # Import the optional operator suite only for the explicitly selected backend.
+            from vllm_ascend.models.deepseek_v41.flashinfer.runtime import validate_flashinfer_config
+
+            if _get_deepseek_v4_variant(vllm_config.model_config) != "V4.1":
+                raise ValueError("FLASHINFER_MLA_SPARSE_DSV41 requires DeepSeek V4.1")
+            validate_flashinfer_config(vllm_config)
+        elif backend not in (None, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
             logger.info(
                 "User specified attention backend '%s'. Note that Ascend NPU "
                 "will use its registered plugin backend instead. Resetting to None.",

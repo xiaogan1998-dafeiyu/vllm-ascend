@@ -314,6 +314,17 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
     to the local checkpoint path.
 
+    To try FlashInfer sparse MLA on Ascend 950, install a compatible
+    `flashinfer-ascend-a5` wheel with the `catlass-dsl` extra and
+    `ascend-catlass==2.3.0`. Add `--attention-backend FLASHINFER_MLA_SPARSE_DSV41`
+    to the command below. Keep `--no-swa-bounded-replay` and omit
+    `--speculative-config` unless the wheel supports the corresponding
+    window masks for bounded replay and DSpark.
+
+    This experimental backend requires local KV cache and a parallel size
+    of 1 for prefill context, decode context, and pipeline parallelism.
+    Leave the attention backend unset to keep the default behavior.
+
     ```bash
     #!/usr/bin/env bash
 
