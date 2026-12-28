@@ -3,13 +3,16 @@
 """Select the paired cache writer and attention reader for DeepSeek V4.1."""
 
 from dataclasses import dataclass
-from typing import ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .cache_config import DSV41PackedKVFormat
+
+if TYPE_CHECKING:
+    from .mixed_quant_attention import MixedQuantPackedCacheOps
 
 
 @dataclass(frozen=True)
@@ -88,7 +91,7 @@ def uses_flashinfer(config: VllmConfig) -> bool:
     return backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41
 
 
-def resolve_packed_cache_ops(config: VllmConfig) -> DSV41PackedCacheOps | None:
+def resolve_packed_cache_ops(config: VllmConfig) -> DSV41PackedCacheOps | type["MixedQuantPackedCacheOps"] | None:
     if uses_flashinfer(config):
         from .flashinfer.mla import FlashInferPackedCacheOps
 
