@@ -1,0 +1,8 @@
+pr: 28955
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 users on Ascend 950 can now select experimental FlashInfer
+      sparse MLA with `--attention-backend FLASHINFER_MLA_SPARSE_DSV41`.
+      Install a compatible `flashinfer-ascend-a5` wheel with
+      `ascend-catlass==2.3.0` and use a local KV cache.
