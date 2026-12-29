@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""CPU contract tests from V4.1 selection to the FlashInfer function boundary."""
+
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import torch
+
+from vllm_ascend.attention import dsa_v41
+from vllm_ascend.models.deepseek_v41.flashinfer import indexer as fi
+from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+
+class TestFlashInferIndexer(TestCase):
+    def setUp(self):
+        self.meta = SimpleNamespace(
+            storage_block_size=128,
+            compress_ratio=1,
+            causal=True,
+            qli_metadata=object(),
+            cache_seq_lens=torch.tensor([11, 16387], dtype=torch.int32),
+            max_cache_seq_len=16387,
+            block_table=torch.arange(258, dtype=torch.int32).view(2, 129),
+            num_reqs=2,
+            num_actual_reqs=2,
+            num_actual_tokens=2,
+            num_input_tokens=2,
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            num_prefills=0,
+            num_decodes=2,
+            indexer_compact_lens=None,
+        )
+        self.raw = torch.zeros(258, 128 * 68 + 16, dtype=torch.uint8)
+        self.source = SimpleNamespace(
+            kv_cache=(
+                self.raw[:, : 128 * 64].view(258, 128, 1, 64),
+                self.raw[:, 128 * 64 : 128 * 68].view(258, 128, 1, 4),
+            )
+        )
+        self.folded = object()
+        self.context = SimpleNamespace(
+            no_compile_layers={"index": self.source, "index_folded": SimpleNamespace(kv_cache=self.folded)}
+        )
+        self.impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+        self.impl.index_k_source_prefix = "index"
+        self.impl.use_deepselect_indexer = False
+        self.impl.topology = SimpleNamespace(candidate_topk_blocks=2048, candidate_block_size=8)
+        self.shared = SimpleNamespace(
+            candidates=torch.full((2, 1, 2048), -2, dtype=torch.int32),
+            candidate_lengths=torch.full((2, 1), -2, dtype=torch.int32),
+            topk_indices=torch.full((2, 512), -2, dtype=torch.int32),
+            topk_lengths=torch.full((2, 1), -2, dtype=torch.int32),
+        )
+        self.fallback = Mock(return_value=(self.shared.topk_indices, self.shared.candidates))
+        idx = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+        idx.use_flashinfer_indexer = True
+        idx.index_topk = 512
+        idx.compress_ratio = 1
+        idx.packed_cache_ops = SimpleNamespace(run_a5_indexer=self.fallback)
+        self.attn = SimpleNamespace(
+            shared_state=self.shared,
+            indexer=idx,
+            uses_a5_packed_cache=True,
+        )
+        q = torch.arange(4096).to(torch.uint8).view(2, 32, 64)
+        self.prepared = SimpleNamespace(
+            query=q,
+            quantized_query=q,
+            quantize_done=None,
+            query_scale=q[:, :, :4].contiguous().view(2, 32, 2, 2),
+            weights=torch.randn(2, 64)[:, ::2],
+        )
+        self.positions = torch.tensor([10, 16386])
+        indices = torch.full((2, 512), -1, dtype=torch.int32)
+        indices[:, :4] = torch.tensor([[1, 2147483647, 4, 11], [0, 7, -1, 16386]])
+        self.blocks = torch.full((2, 2048), -1, dtype=torch.int32)
+        self.blocks[0, :2] = torch.tensor([0, 1])
+        self.blocks[1] = torch.arange(2048)
+        self.blocks[1, -1] = 2048
+        self.ops = Mock()
+        self.ops.quant_lightning_indexer.return_value = (
+            indices,
+            None,
+            self.blocks,
+            torch.tensor([11, 16379], dtype=torch.int32),
+        )
+        self.ops.quant_sparse_lightning_indexer.return_value = indices.clone()
+        fi._load_ops.cache_clear()
+        self.addCleanup(fi._load_ops.cache_clear)
+
+    def select(self, layer):
+        self.impl.role = SimpleNamespace(
+            has_long_context=True,
+            is_index_source=layer != 26,
+            is_candidate_source=layer == 20,
+            uses_candidate_filter=layer > 20,
+        )
+        with (
+            patch.object(dsa_v41, "get_forward_context", return_value=self.context),
+            patch.object(fi, "import_module", return_value=self.ops),
+        ):
+            return self.impl._select_sparse_indices(
+                self.attn,
+                self.positions,
+                SimpleNamespace(indexer=SimpleNamespace(cache=self.meta)),
+                prepared_indexer=self.prepared,
+            )
+
+    def test_original_backend_skips_flashinfer(self):
+        self.attn.indexer.use_flashinfer_indexer = False
+        with patch.object(fi, "_load_ops", side_effect=AssertionError("unexpected FlashInfer import")):
+            self.select(20)
+        self.fallback.assert_called_once()
+        self.assertEqual(
+            self.fallback.call_args.kwargs["indices_output"].data_ptr(), self.shared.topk_indices.data_ptr()
+        )
+
+    def test_source_sparse_reuse_and_second_sparse(self):
+        out = self.select(20)
+        self.assertEqual(out.data_ptr(), self.shared.topk_indices.data_ptr())
+        self.assertEqual(out[:, :4].tolist(), [[1, 4, -1, -1], [0, 7, 16386, -1]])
+        self.assertEqual(self.shared.topk_lengths.tolist(), [[2], [3]])
+        self.assertEqual(self.shared.candidate_lengths.tolist(), [[2], [2048]])
+        self.assertEqual(self.meta.indexer_compact_lens.tolist(), [11, 16379])
+        visible, table, ids, page, dtype, capacity = self.ops.quant_lightning_indexer_metadata.call_args.args
+        self.assertEqual((visible.tolist(), ids.tolist()), ([11, 16387], [0, 1]))
+        self.assertEqual((page, dtype, capacity, table.shape), (128, torch.int8, 32768, (2, 256)))
+        self.assertTrue((table[:, 129:] == 0).all())
+        (q, sf), kv, w, _ = self.ops.quant_lightning_indexer.call_args.args
+        self.assertEqual((q.dtype, q.shape), (torch.int8, (2, 1, 32, 64)))
+        self.assertEqual((sf.dtype, sf.shape), (torch.int16, (2, 1, 32, 2)))
+        torch.testing.assert_close(q.view(torch.uint8)[:, 0], self.prepared.query)
+        torch.testing.assert_close(sf.view(torch.uint8)[:, 0], self.prepared.query_scale.flatten(-2))
+        self.assertEqual((kv.data_ptr(), kv.stride(0)), (self.raw.data_ptr(), 128 * 68 + 16))
+        self.assertTrue(w.is_contiguous())
+        torch.testing.assert_close(w, self.prepared.weights.bfloat16())
+
+        original = self.shared.candidates.clone()
+        for layer, first in ((24, 2), (28, 3)):
+            self.ops.quant_sparse_lightning_indexer.return_value[0, :4] = torch.tensor([first, 9, -1, -1])
+            self.assertEqual(self.select(layer)[0, :3].tolist(), [first, 9, -1])
+            plan = self.ops.quant_sparse_lightning_indexer_metadata.call_args
+            self.assertEqual(plan.kwargs["compact_lens"].tolist(), [11, 16379])
+            torch.testing.assert_close(plan.args[4], original[:, 0])
+            torch.testing.assert_close(self.shared.candidates, original)
+            if layer == 24:
+                self.assertEqual(self.select(26).data_ptr(), out.data_ptr())
+        self.assertEqual(self.ops.quant_sparse_lightning_indexer_metadata.call_count, 2)
+        self.fallback.assert_not_called()
+
+    def test_c2_multiple_queries_short_capacity(self):
+        self.meta.storage_block_size = 64
+        self.source.kv_cache = (self.raw[:, :4096].view(258, 64, 1, 64), self.raw[:, 4096:4352].view(258, 64, 1, 4))
+        self.meta.compress_ratio = self.attn.indexer.compress_ratio = 2
+        self.meta.max_cache_seq_len = 5
+        self.meta.num_reqs = self.meta.num_actual_reqs = 1
+        self.meta.query_start_loc = torch.tensor([0, 2], dtype=torch.int32)
+        self.meta.cache_seq_lens = torch.tensor([5], dtype=torch.int32)
+        self.meta.num_prefills = 1
+        self.positions = torch.tensor([8, 9])
+        self.prepared.query_scale = self.prepared.query_scale.flatten(-2)
+        out = self.select(14)
+        visible, table, ids, page, _, capacity = self.ops.quant_lightning_indexer_metadata.call_args.args
+        self.assertEqual((visible.tolist(), ids.tolist()), ([4, 5], [0, 0]))
+        self.assertEqual((page, capacity, table.shape), (64, 16384, (2, 256)))
+        torch.testing.assert_close(table[0], table[1])
+        self.assertEqual(out[:, :2].tolist(), [[1, -1], [0, -1]])
+        self.assertTrue((self.shared.candidates == -2).all())
+
+    def test_empty_cache_clears_source_after_previous_forward(self):
+        self.select(20)
+        self.meta.max_cache_seq_len = 0
+        self.assertTrue((self.select(20) == -1).all())
+        self.assertIsNone(self.meta.indexer_compact_lens)
+        self.assertTrue((self.shared.candidate_lengths == 0).all())
+        self.assertTrue((self.shared.topk_lengths == 0).all())
+
+    def test_invalid_blocks_never_reach_gather(self):
+        self.blocks[0, 0] = torch.iinfo(torch.int32).max
+        self.select(20)
+        self.assertEqual(self.shared.candidate_lengths[:, 0].tolist(), [0, 2048])
+        self.assertTrue((self.select(24)[0] == -1).all())
+        plan = self.ops.quant_sparse_lightning_indexer_metadata.call_args
+        self.assertEqual(plan.args[0].tolist(), [0, 16387])
+        self.assertTrue((plan.args[4][0] == -1).all())
+
+    def test_fallback_keeps_original_cache_and_no_stale_candidates(self):
+        self.select(20)
+        for condition in (
+            patch.object(fi, "_in_capture", return_value=True),
+            patch.object(self.meta, "num_prefills", 1),
+            patch.object(self.meta, "storage_block_size", 32),
+            patch.object(self.attn.indexer, "index_topk", 1024),
+            patch.object(self.source, "kv_cache", tuple(v.clone() for v in self.source.kv_cache)),
+            patch.object(self.ops.quant_lightning_indexer, "side_effect", NotImplementedError),
+        ):
+            self.fallback.reset_mock()
+            with condition:
+                self.select(20)
+            self.assertIsNone(self.meta.indexer_compact_lens)
+            self.select(24)
+            self.assertEqual(self.fallback.call_count, 2)
+            self.assertIs(self.fallback.call_args.args[3][2], self.folded)
+        self.ops.quant_sparse_lightning_indexer.assert_not_called()
+
+    def test_only_sparse_falls_back_with_block_counts_and_folded_k(self):
+        self.select(20)
+        original = self.shared.candidates.clone()
+        self.ops.quant_sparse_lightning_indexer.side_effect = NotImplementedError
+        self.select(24)
+        self.fallback.assert_called_once()
+        call = self.fallback.call_args
+        self.assertIs(call.args[3][2], self.folded)
+        self.assertTrue(call.kwargs["uses_candidate_filter"])
+        self.assertEqual(call.kwargs["candidate_lengths"].tolist(), [[2], [2048]])
+        torch.testing.assert_close(call.kwargs["candidates"], original)
+        self.assertEqual(self.meta.indexer_compact_lens.tolist(), [11, 16379])
+
+    def test_malformed_sparse_lengths_cannot_broadcast(self):
+        self.select(20)
+        for lengths in (torch.tensor([11], dtype=torch.int32), torch.tensor([11, 16379], dtype=torch.int64)):
+            self.meta.indexer_compact_lens = lengths
+            self.select(24)
+        self.assertEqual(self.fallback.call_count, 2)
+        self.ops.quant_sparse_lightning_indexer_metadata.assert_not_called()
+
+    def test_missing_scale_and_unquantized_fallback(self):
+        self.prepared.query_scale = None
+        with self.assertRaisesRegex(ValueError, "query_scale"):
+            self.select(20)
+        self.fallback.assert_not_called()
+        self.prepared.quantized_query = None
+        self.prepared.query = torch.randn(2, 32, 128, dtype=torch.bfloat16)
+        self.select(20)
+        self.fallback.assert_called_once()
+        self.assertIs(self.fallback.call_args.args[0], self.prepared.query)
+        self.assertIsNone(self.fallback.call_args.kwargs["quantized_query"])
+        self.ops.quant_lightning_indexer.assert_not_called()
+
+    def test_dense_2048_preserves_output_and_does_not_publish_candidates(self):
+        self.attn.indexer.index_topk = 2048
+        self.shared.topk_indices = torch.empty(2, 2048, dtype=torch.int32)
+        indices = torch.arange(2048, dtype=torch.int32).repeat(2, 1)
+        self.ops.quant_lightning_indexer.return_value = (indices, None, self.blocks, None)
+        out = self.select(14)
+        self.assertEqual(self.ops.quant_lightning_indexer.call_args.kwargs["topk"], 2048)
+        self.assertEqual(out.data_ptr(), self.shared.topk_indices.data_ptr())
+        self.assertEqual(self.shared.topk_lengths.tolist(), [[11], [2048]])
+        self.assertTrue((out[0, 11:] == -1).all())
+        self.assertTrue((self.shared.candidates == -2).all())
+
+    def test_missing_indexer_wheel_falls_back_but_device_error_propagates(self):
+        with patch.object(self, "ops", SimpleNamespace()):
+            self.select(20)
+        self.fallback.assert_called_once()
+        fi._load_ops.cache_clear()
+        self.ops.quant_lightning_indexer.side_effect = RuntimeError("kernel error")
+        with self.assertRaisesRegex(RuntimeError, "kernel error"):
+            self.select(20)
+        self.assertIsNone(self.meta.indexer_compact_lens)

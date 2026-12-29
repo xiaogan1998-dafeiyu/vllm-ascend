@@ -220,6 +220,9 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
+    # Source and consumers look up the same index K metadata within a forward.
+    # Keep token counts separate from the CANN candidate block counts.
+    indexer_compact_lens: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -790,6 +793,9 @@ class AscendDSAV41Impl:
             return shared.topk_indices[:num_tokens]
 
         source_cache, read_metadata = self._read_index_cache(attn, metadata.indexer.cache)
+        if self.role.is_candidate_source:
+            # Invalidate before any early return (including DeepSelect or an empty cache).
+            read_metadata.indexer_compact_lens = None
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
