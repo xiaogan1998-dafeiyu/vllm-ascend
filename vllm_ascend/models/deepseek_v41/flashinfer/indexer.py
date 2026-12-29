@@ -10,6 +10,7 @@ from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from vllm.logger import logger
 
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
 _BLOCKS = 2048
 _BLOCK_SIZE = 8
 _KV_ALIGNMENT = 16384
+# A QSLI plan owns roughly 1 MiB of KV per row, even for short contexts.
+# Bound the live snapshot to one group within the fused planner's row limit.
+_QSLI_CHUNK_ROWS = 384
 
 
 @dataclass(frozen=True)
@@ -104,11 +108,11 @@ def _supported(req: IndexerRequest, tokens: int, sparse: bool) -> bool:
         or meta.qli_metadata is None
         or meta.cache_seq_lens is None
         or not 0 < meta.max_cache_seq_len <= meta.block_table.shape[1] * page
-        or not 0 < meta.num_reqs == meta.num_actual_reqs
+        or not 0 < meta.num_actual_reqs <= meta.num_reqs
         or tokens != meta.num_actual_tokens
-        or tokens != meta.num_input_tokens
-        or meta.num_reqs + 1 > meta.query_start_loc.numel()
-        or meta.num_reqs > min(meta.block_table.shape[0], meta.cache_seq_lens.numel())
+        or tokens > meta.num_input_tokens
+        or meta.num_actual_reqs + 1 > meta.query_start_loc.numel()
+        or meta.num_actual_reqs > min(meta.block_table.shape[0], meta.cache_seq_lens.numel())
     ):
         return False
     if not (req.is_candidate_source or sparse):
@@ -122,12 +126,10 @@ def _supported(req: IndexerRequest, tokens: int, sparse: bool) -> bool:
         or not compact.is_contiguous()
     ):
         return False
-    # TODO(#28718): QSLI currently exposes only paged decode. Keep the source
-    # and consumers on the original path for prefill, mixed and unknown batches.
+    # As in run_a5_indexer, layer roles select the operator. Causality is
+    # expressed per query row for prefill, decode and mixed batches alike.
     return (
         not (req.is_candidate_source and sparse)
-        and meta.num_prefills == 0
-        and meta.num_decodes == meta.num_reqs
         and req.candidate_topk_blocks == _BLOCKS
         and req.candidate_block_size == _BLOCK_SIZE
         and req.candidates is not None
@@ -143,11 +145,14 @@ def _row_inputs(req: IndexerRequest, positions: torch.Tensor):
     """Map request-level metadata to the FI per-query ABI, in index-cache coordinates."""
     meta = req.cache
     assert meta.cache_seq_lens is not None
-    ends = meta.query_start_loc[1 : meta.num_reqs + 1].contiguous()
+    # Attention passes only the live query prefix, but the scheduler can
+    # still pad request metadata. Exclude those rows from request lookup.
+    num_reqs = meta.num_actual_reqs
+    ends = meta.query_start_loc[1 : num_reqs + 1].contiguous()
     rows = torch.arange(positions.numel(), device=positions.device, dtype=ends.dtype)
     owners = torch.searchsorted(ends, rows, right=True, out_int32=True)
-    live = owners < meta.num_reqs
-    ids = owners.clamp_max(meta.num_reqs - 1).long()
+    live = owners < num_reqs
+    ids = owners.clamp_max(num_reqs - 1).long()
     used = meta.cache_seq_lens.index_select(0, ids)
     # C2 lengths are already compressed. A query between writes can still see
     # history, so the compressed slot mapping cannot be used as a live mask.
@@ -158,7 +163,7 @@ def _row_inputs(req: IndexerRequest, positions: torch.Tensor):
     width = capacity // meta.storage_block_size
     table = meta.block_table[:, :width].index_select(0, ids).int().contiguous()
     if table.shape[1] < width:
-        table = torch.nn.functional.pad(table, (0, width - table.shape[1]))
+        table = F.pad(table, (0, width - table.shape[1]))
     return visible, table, owners, capacity
 
 
@@ -241,20 +246,27 @@ def run_indexer(source_cache, query, weights, positions, metadata, *, sparse: bo
             assert req.candidates is not None
             compact = req.cache.indexer_compact_lens
             assert compact is not None
-            # A metadata handle owns a snapshot of KV. Rebuild it on every call
-            # so reused buffer addresses cannot expose a previous forward.
             visible = visible.masked_fill(compact == 0, 0)
-            plan = ops.quant_sparse_lightning_indexer_metadata(
-                visible,
-                table,
-                owners,
-                page,
-                req.candidates[:, 0].contiguous(),
-                torch.int8,
-                _BLOCK_SIZE,
-                compact_lens=compact,
-            )
-            selected = ops.quant_sparse_lightning_indexer((data, sf), kv, w, plan, topk=req.topk)
+            chunks = []
+            for start in range(0, tokens, _QSLI_CHUNK_ROWS):
+                rows = slice(start, start + _QSLI_CHUNK_ROWS)
+                plan = ops.quant_sparse_lightning_indexer_metadata(
+                    visible[rows],
+                    table[rows],
+                    owners[rows],
+                    page,
+                    req.candidates[rows, 0].contiguous(),
+                    torch.int8,
+                    _BLOCK_SIZE,
+                    compact_lens=compact[rows],
+                )
+                chunks.append(
+                    ops.quant_sparse_lightning_indexer((data[rows], sf[rows]), kv, w[rows], plan, topk=req.topk)
+                )
+                # Release the snapshot before building the next plan. Only
+                # publish Top-K once every chunk has completed successfully.
+                del plan
+            selected = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
         else:
             plan = ops.quant_lightning_indexer_metadata(visible, table, owners, page, torch.int8, capacity)
             selected, _, blocks, compact = ops.quant_lightning_indexer((data, sf), kv, w, plan, topk=req.topk)

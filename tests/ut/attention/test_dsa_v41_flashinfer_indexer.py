@@ -201,6 +201,108 @@ class TestFlashInferIndexer(TestCase):
         self.assertEqual(self.ops.quant_sparse_lightning_indexer_metadata.call_count, 2)
         self.fallback.assert_not_called()
 
+    def test_prefill_candidate_source_and_sparse_apply_per_query_causality(self):
+        self.meta.num_reqs = self.meta.num_actual_reqs = self.meta.num_prefills = 1
+        self.meta.num_decodes = 0
+        self.meta.query_start_loc = torch.tensor([0, 2], dtype=torch.int32)
+        self.meta.max_cache_seq_len = 9
+        self.meta.cache_seq_lens = torch.tensor([9], dtype=torch.int32)
+        self.positions = torch.tensor([7, 8])
+        self.blocks.fill_(-1)
+        self.blocks[:, :2] = torch.tensor([[0, -1], [0, 1]])
+        indices = torch.full((2, 512), -1, dtype=torch.int32)
+        indices[:, :3] = torch.tensor([[2, 7, 8], [3, 8, 9]])
+        self.ops.quant_lightning_indexer.return_value = (
+            indices,
+            None,
+            self.blocks,
+            torch.tensor([8, 9], dtype=torch.int32),
+        )
+        self.ops.quant_sparse_lightning_indexer.return_value = indices.clone()
+        self.ops.quant_sparse_lightning_indexer.return_value[:, 0] = 1
+
+        self.assertEqual(self.select(20)[:, :3].tolist(), [[2, 7, -1], [3, 8, -1]])
+        self.assertEqual(self.shared.candidate_lengths.tolist(), [[1], [2]])
+        self.assertEqual(self.select(24)[:, :3].tolist(), [[1, 7, -1], [1, 8, -1]])
+        self.assertEqual(self.shared.topk_lengths.tolist(), [[2], [2]])
+        for op in (self.ops.quant_lightning_indexer_metadata, self.ops.quant_sparse_lightning_indexer_metadata):
+            visible, table, owners = op.call_args.args[:3]
+            self.assertEqual((visible.tolist(), owners.tolist()), ([8, 9], [0, 0]))
+            torch.testing.assert_close(table[0], table[1])
+        sparse = self.ops.quant_sparse_lightning_indexer_metadata.call_args
+        self.assertEqual(sparse.kwargs["compact_lens"].tolist(), [8, 9])
+        torch.testing.assert_close(sparse.args[4], self.blocks)
+        self.fallback.assert_not_called()
+
+    def test_eager_padding_only_live_requests_contribute_rows(self):
+        self.meta.num_input_tokens = 4
+        self.meta.num_reqs = 3
+        self.meta.query_start_loc = torch.tensor([0, 1, 2, 4], dtype=torch.int32)
+        self.meta.block_table = torch.cat([self.meta.block_table, torch.full_like(self.meta.block_table[:1], -1)])
+        self.meta.cache_seq_lens = torch.tensor([11, 16387, 0], dtype=torch.int32)
+        for layer in (14, 20, 24):
+            self.assertEqual(self.select(layer).shape, (2, 512))
+        self.assertEqual(self.ops.quant_lightning_indexer.call_count, 2)
+        for op in (self.ops.quant_lightning_indexer_metadata, self.ops.quant_sparse_lightning_indexer_metadata):
+            visible, table, owners = op.call_args.args[:3]
+            self.assertEqual((visible.tolist(), owners.tolist()), ([11, 16387], [0, 1]))
+            torch.testing.assert_close(table[:, :129], self.meta.block_table[:2])
+        self.fallback.assert_not_called()
+
+    def test_mixed_batch_preserves_request_and_row_order_across_sparse_chunks(self):
+        # One decode row followed by a prefill that spans two QSLI plans.
+        self.meta.num_prefills = self.meta.num_decodes = 1
+        self.meta.num_input_tokens = self.meta.num_actual_tokens = 3
+        self.meta.query_start_loc = torch.tensor([0, 1, 3], dtype=torch.int32)
+        self.positions = torch.tensor([10, 16385, 16386])
+        for buf in vars(self.shared).values():
+            buf.resize_(3, *buf.shape[1:]).fill_(-2)
+        self.prepared.query = self.prepared.quantized_query = (
+            torch.arange(3, dtype=torch.uint8)[:, None, None].expand(3, 32, 64).contiguous()
+        )
+        self.prepared.query_scale = self.prepared.query[:, :, :4].contiguous()
+        self.prepared.weights = torch.randn(3, 32)
+        blocks = self.blocks[[0, 1, 1]]
+        blocks[1, 1:-1] += 1
+        indices = torch.full((3, 512), -1, dtype=torch.int32)
+        indices[:, 0] = 0
+        compact = torch.tensor([11, 16378, 16379], dtype=torch.int32)
+        self.ops.quant_lightning_indexer.return_value = (indices, None, blocks, compact)
+        self.select(20)
+        self.assertEqual(self.shared.candidate_lengths.tolist(), [[2], [2048], [2048]])
+        expected = torch.full_like(indices, -1)
+        expected[:, :2] = torch.tensor([[10, -1], [1, 16385], [2, 16386]])
+        self.ops.quant_sparse_lightning_indexer.side_effect = [expected[:2], expected[2:]]
+        with patch.object(fi, "_QSLI_CHUNK_ROWS", 2):
+            torch.testing.assert_close(self.select(24), expected)
+        self.assertEqual(self.shared.topk_lengths.tolist(), [[1], [2], [2]])
+        plans = self.ops.quant_sparse_lightning_indexer_metadata.call_args_list
+        self.assertEqual([p.args[0].tolist() for p in plans], [[11, 16386], [16387]])
+        self.assertEqual([p.args[2].tolist() for p in plans], [[0, 1], [1]])
+        torch.testing.assert_close(torch.cat([p.args[1] for p in plans])[:, :129], self.meta.block_table[[0, 1, 1]])
+        torch.testing.assert_close(torch.cat([p.args[4] for p in plans]), blocks)
+        torch.testing.assert_close(torch.cat([p.kwargs["compact_lens"] for p in plans]), compact)
+        calls = self.ops.quant_sparse_lightning_indexer.call_args_list
+        torch.testing.assert_close(
+            torch.cat([c.args[0][0] for c in calls])[:, 0].view(torch.uint8), self.prepared.query
+        )
+        torch.testing.assert_close(
+            torch.cat([c.args[0][1] for c in calls])[:, 0].view(torch.uint8), self.prepared.query_scale
+        )
+        torch.testing.assert_close(torch.cat([c.args[2] for c in calls]), self.prepared.weights.bfloat16())
+        self.fallback.assert_not_called()
+
+    def test_sparse_unsupported_later_chunk_falls_back_for_whole_batch(self):
+        previous = self.select(20).clone()
+        lengths = self.shared.topk_lengths.clone()
+        self.ops.quant_sparse_lightning_indexer.side_effect = [torch.zeros_like(previous[:1]), NotImplementedError]
+        with patch.object(fi, "_QSLI_CHUNK_ROWS", 1):
+            self.select(24)
+        self.fallback.assert_called_once()
+        self.assertEqual(self.fallback.call_args.kwargs["candidate_lengths"].tolist(), [[2], [2048]])
+        torch.testing.assert_close(self.shared.topk_indices, previous)
+        torch.testing.assert_close(self.shared.topk_lengths, lengths)
+
     def test_c2_multiple_queries_short_capacity(self):
         self.meta.storage_block_size = 64
         self.source.kv_cache = (self.raw[:, :4096].view(258, 64, 1, 64), self.raw[:, 4096:4352].view(258, 64, 1, 4))
@@ -210,6 +312,7 @@ class TestFlashInferIndexer(TestCase):
         self.meta.query_start_loc = torch.tensor([0, 2], dtype=torch.int32)
         self.meta.cache_seq_lens = torch.tensor([5], dtype=torch.int32)
         self.meta.num_prefills = 1
+        self.meta.num_decodes = 0
         self.positions = torch.tensor([8, 9])
         self.prepared.query_scale = self.prepared.query_scale.flatten(-2)
         out = self.select(14)
@@ -241,7 +344,9 @@ class TestFlashInferIndexer(TestCase):
         self.select(20)
         for condition in (
             patch.object(fi, "_in_capture", return_value=True),
-            patch.object(self.meta, "num_prefills", 1),
+            patch.object(self.meta, "causal", False),
+            patch.object(self.meta, "num_input_tokens", 1),
+            patch.object(self.meta, "num_actual_reqs", 3),
             patch.object(self.meta, "storage_block_size", 32),
             patch.object(self.attn.indexer, "index_topk", 1024),
             patch.object(self.source, "kv_cache", tuple(v.clone() for v in self.source.kv_cache)),
@@ -277,18 +382,31 @@ class TestFlashInferIndexer(TestCase):
         self.assertEqual(self.fallback.call_count, 2)
         self.ops.quant_sparse_lightning_indexer_metadata.assert_not_called()
 
-    def test_missing_scale_and_unquantized_fallback(self):
+    def test_packed_query_requires_scale(self):
         self.prepared.query_scale = None
         with self.assertRaisesRegex(ValueError, "query_scale"):
             self.select(20)
         self.fallback.assert_not_called()
+        self.ops.quant_lightning_indexer.assert_not_called()
+
+    def test_unpacked_query_uses_a5_quantizer_once_even_on_fallback(self):
+        packed, scale = self.prepared.quantized_query, self.prepared.query_scale
         self.prepared.quantized_query = None
+        self.prepared.query_scale = None
         self.prepared.query = torch.randn(2, 32, 128, dtype=torch.bfloat16)
-        self.select(20)
+        with patch.object(DeepseekV41Indexer, "quantize_query", return_value=(packed, scale)) as quantize:
+            self.select(20)
+            quantize.assert_called_once_with(self.prepared.query)
+            self.ops.quant_lightning_indexer.assert_called_once()
+            self.fallback.assert_not_called()
+            quantize.reset_mock()
+            self.ops.quant_sparse_lightning_indexer.side_effect = NotImplementedError
+            self.select(24)
+            quantize.assert_called_once_with(self.prepared.query)
         self.fallback.assert_called_once()
         self.assertIs(self.fallback.call_args.args[0], self.prepared.query)
-        self.assertIsNone(self.fallback.call_args.kwargs["quantized_query"])
-        self.ops.quant_lightning_indexer.assert_not_called()
+        self.assertIs(self.fallback.call_args.kwargs["quantized_query"], packed)
+        self.assertIs(self.fallback.call_args.kwargs["query_scale"], scale)
 
     def test_dense_2048_preserves_output_and_does_not_publish_candidates(self):
         self.attn.indexer.index_topk = 2048

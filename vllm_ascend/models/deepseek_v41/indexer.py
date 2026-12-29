@@ -312,9 +312,13 @@ class DeepseekV41Indexer(nn.Module):
         if self.packed_cache_ops is not None:
             if quantized_query is not None and query_scale is None:
                 raise ValueError("A packed A5 indexer query requires query_scale")
-            if self.use_flashinfer_indexer and quantized_query is not None:
+            if self.use_flashinfer_indexer:
                 from .flashinfer.indexer import IndexerRequest, run_indexer
 
+                # Direct select() callers can supply an unpacked query. Use
+                # the same MXFP4 quantizer as A5 and reuse its output on fallback.
+                if quantized_query is None:
+                    quantized_query, query_scale = self.quantize_query(query)
                 request = IndexerRequest(
                     cache=source_metadata,
                     topk=topk,
