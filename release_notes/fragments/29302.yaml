@@ -1,0 +1,9 @@
+pr: 29302
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 on Ascend 950 can now use FlashInfer QLI and QSLI for
+      eager sparse index selection with
+      `--attention-backend FLASHINFER_MLA_SPARSE_DSV41` and a compatible
+      FlashInfer-Ascend wheel. Candidate filtering uses FlashInfer only
+      for supported paged decode batches.
