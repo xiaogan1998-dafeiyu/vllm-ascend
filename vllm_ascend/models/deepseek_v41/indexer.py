@@ -23,6 +23,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.operator_backend import IndexerRequest
 from vllm_ascend.ops.triton.fold_indexer_cache import INDEX_KEY_BYTES, INDEX_SCALE_BYTES
 from vllm_ascend.ops.triton.paged_mqa_rows import build_mqa_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
@@ -67,13 +68,9 @@ class DeepseekV41Indexer(nn.Module):
     ):
         super().__init__()
         self.owns_k = owns_k
+        # The device adaptor owns index-cache writes and the A5 fallback.
+        # Attention supplies the optional selection backend separately.
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
-        self.use_flashinfer_indexer = False
-        attention_config = getattr(vllm_config, "attention_config", None)
-        if self.packed_cache_ops is not None and getattr(attention_config, "backend", None) is not None:
-            from .operator_backend import uses_flashinfer
-
-            self.use_flashinfer_indexer = uses_flashinfer(vllm_config)
         self.compress_ratio = compress_ratio
         self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
@@ -206,6 +203,7 @@ class DeepseekV41Indexer(nn.Module):
         candidate_lengths=None,
         topk_lengths=None,
         indices_output=None,
+        operator_backend=None,
     ):
         """Score index K, optionally filter blocks, then return position TopK."""
         query = self.project_query(qr)
@@ -226,6 +224,7 @@ class DeepseekV41Indexer(nn.Module):
             candidate_lengths=candidate_lengths,
             topk_lengths=topk_lengths,
             indices_output=indices_output,
+            operator_backend=operator_backend,
         )
 
     def project_query(self, qr):
@@ -275,6 +274,7 @@ class DeepseekV41Indexer(nn.Module):
         indices_output=None,
         quantized_query=None,
         query_scale=None,
+        operator_backend=None,
     ):
         """Select sparse indices on paged K. Candidates are block IDs, not positions.
 
@@ -312,9 +312,9 @@ class DeepseekV41Indexer(nn.Module):
         if self.packed_cache_ops is not None:
             if quantized_query is not None and query_scale is None:
                 raise ValueError("A packed A5 indexer query requires query_scale")
-            if self.use_flashinfer_indexer:
-                from .flashinfer.indexer import IndexerRequest, run_indexer
-
+            # The default device adaptor has no optional operator stages.
+            capabilities = getattr(operator_backend, "capabilities", None)
+            if capabilities is not None and (capabilities.qsli if uses_candidate_filter else capabilities.qli):
                 # Direct select() callers can supply an unpacked query. Use
                 # the same MXFP4 quantizer as A5 and reuse its output on fallback.
                 if quantized_query is None:
@@ -329,7 +329,7 @@ class DeepseekV41Indexer(nn.Module):
                     candidates=candidates,
                     candidate_lengths=candidate_lengths,
                 )
-                result = run_indexer(
+                result = operator_backend.run_indexer(
                     source_cache,
                     (quantized_query, query_scale),
                     weights,
@@ -366,9 +366,9 @@ class DeepseekV41Indexer(nn.Module):
                 quantized_query=quantized_query,
                 query_scale=query_scale,
             )
-            if self.use_flashinfer_indexer and is_candidate_source:
-                # Only a completed CANN source may supply candidates to FI.
-                # Defer conversion until a sparse layer actually uses FI.
+            if is_candidate_source and capabilities is not None and capabilities.qsli:
+                # A sparse consumer can run even when the backend has no QLI.
+                # Keep the CANN block counts intact until that consumer runs.
                 source_metadata.indexer_compact_lens = None
                 source_metadata.indexer_cann_candidates = candidate_out
             return selected, candidate_out

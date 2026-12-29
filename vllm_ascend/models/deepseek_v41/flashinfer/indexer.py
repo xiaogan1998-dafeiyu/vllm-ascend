@@ -8,7 +8,6 @@ from functools import cache
 from importlib import import_module
 from importlib.metadata import version
 from inspect import signature
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -17,28 +16,11 @@ from vllm.logger import logger
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 from ..indexer import page_view
-from ..operator_backend import IndexerResult
-
-if TYPE_CHECKING:
-    from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
+from ..operator_backend import IndexerRequest, IndexerResult
 
 _BLOCKS = 2048
 _BLOCK_SIZE = 8
 _KV_ALIGNMENT = 16384
-
-
-@dataclass(frozen=True)
-class IndexerRequest:
-    """Only the configured candidate source publishes into shared buffers."""
-
-    cache: "AscendDSAV41Metadata"
-    topk: int
-    compress_ratio: int
-    is_candidate_source: bool
-    candidate_block_size: int
-    candidate_topk_blocks: int
-    candidates: torch.Tensor | None
-    candidate_lengths: torch.Tensor | None
 
 
 @dataclass
@@ -105,6 +87,7 @@ def _guard_indexer_kernels(sparse: bool) -> bool:
     # writes. Ranks compiling the same kernel otherwise unlink each other's
     # extern depfiles. The public runners lazily import several kernel modules.
     operator = _operator(sparse)
+    modules: tuple[str, ...]
     if sparse:
         modules = ("_reference_sparse_metadata_tla", "kernels", "_deepselect_reference_tla", "_restore_tla")
     else:
