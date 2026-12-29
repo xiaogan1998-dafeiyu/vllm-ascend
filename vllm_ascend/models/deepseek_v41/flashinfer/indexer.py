@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Eager Ascend 950 index selection on shared MXFP4 pages."""
+"""Ascend 950 index selection on shared MXFP4 pages."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import cache
 from importlib import import_module
 from importlib.metadata import version
@@ -40,19 +41,61 @@ class IndexerRequest:
     candidate_lengths: torch.Tensor | None
 
 
+@dataclass
+class _IndexerOps:
+    prepare: Callable
+    select: Callable
+    # Only successful graph warmups populate this set. Never cache a plan or KV.
+    warmed: set[tuple] = field(default_factory=set)
+
+
+@dataclass
+class _CapturedIndexers:
+    """Keep the FI handles (including their Python-owned snapshots) with this graph."""
+
+    calls: list[tuple] = field(default_factory=list)
+
+
+def _operator(sparse: bool) -> str:
+    return "quant_sparse_lightning_indexer" if sparse else "quant_lightning_indexer"
+
+
 @cache
-def _load_ops():
-    # A wheel supporting sparse MLA alone is still a valid WS-1 installation.
+def _fallback(sparse: bool, reason: str) -> None:
+    logger.warning("FlashInfer %s unavailable, using the A5 indexer: %s", _operator(sparse), reason)
+
+
+@cache
+def _load_ops(sparse: bool):
+    # A wheel may expose either indexer independently of the other.
     try:
         ops = import_module("flashinfer.deepseek_v4_1")
-        signature(ops.quant_lightning_indexer_metadata).bind(*([None] * 6))
-        signature(ops.quant_sparse_lightning_indexer_metadata).bind(*([None] * 7), compact_lens=None)
-        for op in (ops.quant_lightning_indexer, ops.quant_sparse_lightning_indexer):
-            signature(op).bind(None, None, None, None, topk=512)
+        name = _operator(sparse)
+        prepare = getattr(ops, f"{name}_metadata")
+        select = getattr(ops, name)
+        if sparse:
+            signature(prepare).bind(*([None] * 7), compact_lens=None)
+        else:
+            signature(prepare).bind(*([None] * 6))
+        signature(select).bind(None, None, None, None, topk=512)
     except (ImportError, AttributeError, OSError, TypeError, ValueError) as exc:
-        logger.warning("FlashInfer QLI/QSLI unavailable, using the A5 indexer: %s", exc)
+        _fallback(sparse, str(exc))
         return None
-    return ops
+    return _IndexerOps(prepare, select)
+
+
+@cache
+def _capture_safe(sparse: bool) -> bool:
+    # Older wheels can still be used eagerly. Neither operator has parameter
+    # update tasks in this adapter, so require an explicit capture-safe ABI.
+    try:
+        from flashinfer.runtime import GraphCapability, get_global_registry
+
+        kernel = f"catlass_dsl/deepseek_v4_1/{_operator(sparse)}/Ascend950"
+        capability, updates = get_global_registry().graph_requirements(kernel)
+        return capability == GraphCapability.CAPTURE_SAFE and not updates
+    except (ImportError, AttributeError, KeyError, OSError):
+        return False
 
 
 @cache
@@ -61,11 +104,10 @@ def _guard_indexer_kernels(sparse: bool) -> bool:
     # TODO(#28718): Remove this when CATLASS serializes concurrent JIT cache
     # writes. Ranks compiling the same kernel otherwise unlink each other's
     # extern depfiles. The public runners lazily import several kernel modules.
+    operator = _operator(sparse)
     if sparse:
-        operator = "quant_sparse_lightning_indexer"
         modules = ("_reference_sparse_metadata_tla", "kernels", "_deepselect_reference_tla", "_restore_tla")
     else:
-        operator = "quant_lightning_indexer"
         modules = ("_pack", "_score", "_select")
 
     try:
@@ -88,14 +130,13 @@ def _guard_indexer_kernels(sparse: bool) -> bool:
 
 
 def _in_capture(device):
-    # TODO(#28718): Remove the eager guard once both indexers support ACLGraph
-    # capture and their per-step metadata is safe to replay.
     return device.type == "npu" and torch.npu.is_current_stream_capturing()
 
 
-def _supported(req: IndexerRequest, tokens: int, sparse: bool) -> bool:
+def _supported(req: IndexerRequest, tokens: int, sparse: bool, *, graph: bool) -> bool:
     meta = req.cache
     page = meta.storage_block_size
+    num_reqs = meta.num_reqs if graph else meta.num_actual_reqs
     if (
         req.topk not in (512, 2048)
         or page not in (64, 128)
@@ -108,19 +149,33 @@ def _supported(req: IndexerRequest, tokens: int, sparse: bool) -> bool:
         or not 0 < meta.num_actual_reqs <= meta.num_reqs
         or tokens != meta.num_actual_tokens
         or tokens > meta.num_input_tokens
-        or meta.num_actual_reqs + 1 > meta.query_start_loc.numel()
-        or meta.num_actual_reqs > min(meta.block_table.shape[0], meta.cache_seq_lens.numel())
+        or num_reqs + 1 > meta.query_start_loc.numel()
+        or num_reqs > min(meta.block_table.shape[0], meta.cache_seq_lens.numel())
     ):
         return False
     if not (req.is_candidate_source or sparse):
         return True
     compact = meta.indexer_compact_lens
-    if sparse and (
-        compact is None
-        or compact.shape != (tokens,)
-        or compact.dtype != torch.int32
-        or compact.device != meta.cache_seq_lens.device
-        or not compact.is_contiguous()
+    cann = getattr(meta, "indexer_cann_candidates", None)
+    if sparse and compact is None and cann is None:
+        return False
+    if (
+        sparse
+        and compact is not None
+        and (
+            compact.shape != (tokens,)
+            or compact.dtype != torch.int32
+            or compact.device != meta.cache_seq_lens.device
+            or not compact.is_contiguous()
+        )
+    ):
+        return False
+    if (
+        sparse
+        and cann is not None
+        and (
+            cann.shape != (tokens, 1, _BLOCKS) or cann.dtype != torch.int32 or cann.device != meta.cache_seq_lens.device
+        )
     ):
         return False
     # As in run_a5_indexer, layer roles select the operator. Causality is
@@ -132,19 +187,21 @@ def _supported(req: IndexerRequest, tokens: int, sparse: bool) -> bool:
         and req.candidates is not None
         and req.candidates.shape == (tokens, 1, _BLOCKS)
         and req.candidates.dtype == torch.int32
+        and req.candidates.device == meta.cache_seq_lens.device
         and req.candidate_lengths is not None
         and req.candidate_lengths.shape == (tokens, 1)
         and req.candidate_lengths.dtype == torch.int32
+        and req.candidate_lengths.device == meta.cache_seq_lens.device
     )
 
 
-def _row_inputs(req: IndexerRequest, positions: torch.Tensor):
+def _row_inputs(req: IndexerRequest, positions: torch.Tensor, *, graph: bool):
     """Map request-level metadata to the FI per-query ABI, in index-cache coordinates."""
     meta = req.cache
     assert meta.cache_seq_lens is not None
-    # Attention passes only the live query prefix, but the scheduler can
-    # still pad request metadata. Exclude those rows from request lookup.
-    num_reqs = meta.num_actual_reqs
+    # Eager passes only live queries. Replay uses the captured request extent
+    # and the builder zeros cache_seq_lens for padded requests on device.
+    num_reqs = meta.num_reqs if graph else meta.num_actual_reqs
     ends = meta.query_start_loc[1 : num_reqs + 1].contiguous()
     rows = torch.arange(positions.numel(), device=positions.device, dtype=ends.dtype)
     owners = torch.searchsorted(ends, rows, right=True, out_int32=True)
@@ -154,9 +211,12 @@ def _row_inputs(req: IndexerRequest, positions: torch.Tensor):
     # C2 lengths are already compressed. A query between writes can still see
     # history, so the compressed slot mapping cannot be used as a live mask.
     limit = (positions + 1) // req.compress_ratio
-    visible = torch.minimum(used, limit).clamp(0, meta.max_cache_seq_len).int()
+    # The dummy batch's host maximum is not a bound on future replays.
+    # The table width is fixed, while device lengths and positions change.
+    bound = meta.block_table.shape[1] * meta.storage_block_size if graph else meta.max_cache_seq_len
+    visible = torch.minimum(used, limit).clamp(0, bound).int()
     visible.masked_fill_(~live, 0)
-    capacity = ((meta.max_cache_seq_len + _KV_ALIGNMENT - 1) // _KV_ALIGNMENT) * _KV_ALIGNMENT
+    capacity = ((bound + _KV_ALIGNMENT - 1) // _KV_ALIGNMENT) * _KV_ALIGNMENT
     width = capacity // meta.storage_block_size
     table = meta.block_table[:, :width].index_select(0, ids).int().contiguous()
     if table.shape[1] < width:
@@ -178,6 +238,14 @@ def _compact(indices: torch.Tensor, visible: torch.Tensor, topk: int) -> Indexer
     return IndexerResult(out, lengths)
 
 
+def _check_prefix(blocks: torch.Tensor, prefix: torch.Tensor, counts: torch.Tensor, n: torch.Tensor):
+    """Only strictly increasing, visible block IDs may reach the FI gather."""
+    valid = (blocks >= 0) & (blocks < n[:, None])
+    valid[:, 1:] &= blocks[:, 1:] > blocks[:, :-1]
+    last = blocks.gather(1, (counts - 1).clamp(0, _BLOCKS - 1).long()[:, None]).squeeze(1)
+    return (valid | ~prefix).all(1), last
+
+
 def _publish(req: IndexerRequest, blocks: torch.Tensor, compact: torch.Tensor, visible: torch.Tensor):
     """Keep shared lengths in blocks for fallback. FI expects the exact token count."""
     assert req.candidates is not None and req.candidate_lengths is not None
@@ -193,24 +261,54 @@ def _publish(req: IndexerRequest, blocks: torch.Tensor, compact: torch.Tensor, v
     counts = n.clamp_max(_BLOCKS)
     col = torch.arange(_BLOCKS, dtype=torch.int32, device=visible.device)
     prefix = col < counts[:, None]
-    valid = (blocks >= 0) & (blocks < n[:, None])
-    valid[:, 1:] &= blocks[:, 1:] > blocks[:, :-1]
-    last = blocks.gather(1, (counts - 1).clamp_min(0).long()[:, None]).squeeze(1)
-    ok = (valid | ~prefix).all(1) & ((counts == 0) | (last == n - 1))
+    ok, last = _check_prefix(blocks, prefix, counts, n)
+    ok &= (counts == 0) | (last == n - 1)
     ok &= compact == visible - (n - counts) * _BLOCK_SIZE
     # Never pass a corrupt block ID to a gather. An invalid row has no sparse history.
     req.candidates[:, 0].copy_(blocks.masked_fill(~(prefix & ok[:, None]), -1))
     req.candidate_lengths[:, 0].copy_(counts.masked_fill(~ok, 0))
     req.cache.indexer_compact_lens = compact.masked_fill(~ok, 0)
+    req.cache.indexer_cann_candidates = None
+
+
+def _sparse_inputs(req: IndexerRequest, visible: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize a CANN source once, leaving its shared block buffers intact."""
+    assert req.candidates is not None and req.candidate_lengths is not None
+    meta = req.cache
+    compact = meta.indexer_compact_lens
+    cann = getattr(meta, "indexer_cann_candidates", None)
+    if compact is not None:
+        return (req.candidates if cann is None else cann)[:, 0].contiguous(), compact
+
+    assert cann is not None
+    counts = req.candidate_lengths[:, 0]
+    prefix = torch.arange(_BLOCKS, device=visible.device, dtype=torch.int32) < counts[:, None]
+    # CANN guarantees a valid prefix, but FI also requires increasing IDs.
+    # Move the padding past the valid IDs before sorting the private copy.
+    blocks = cann[:, 0].masked_fill(~prefix, torch.iinfo(torch.int32).max).sort(dim=1).values
+    n = (visible + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+    ok, last = _check_prefix(blocks, prefix, counts, n)
+    # FI reads min(ceil(visible / 8), 2048) blocks, even with explicit lengths.
+    ok &= counts == n.clamp_max(_BLOCKS)
+    blocks.masked_fill_(~(prefix & ok[:, None]), -1)
+    # Subtract the invisible tail only if the last visible block was selected.
+    padding = torch.where(last == n - 1, n * _BLOCK_SIZE - visible, 0)
+    compact = (counts * _BLOCK_SIZE - padding).masked_fill(~ok, 0)
+    meta.indexer_cann_candidates = blocks[:, None]
+    meta.indexer_compact_lens = compact
+    return blocks, compact
 
 
 def run_indexer(source_cache, query, weights, positions, metadata, *, sparse: bool) -> IndexerResult | None:
     """Return None before publishing anything if the original A5 path must run."""
-    if not isinstance(metadata, IndexerRequest) or _in_capture(positions.device):
+    if not isinstance(metadata, IndexerRequest):
         return None
     req = metadata
     tokens = positions.numel()
-    if not tokens or positions.ndim != 1 or not _supported(req, tokens, sparse):
+    capturing = _in_capture(positions.device)
+    graph = capturing or getattr(req.cache, "indexer_graph_mode", False)
+    if not tokens or positions.ndim != 1 or not _supported(req, tokens, sparse, graph=graph):
+        _fallback(sparse, "unsupported indexer metadata or layout")
         return None
     q, scale = query
     if (
@@ -220,50 +318,60 @@ def run_indexer(source_cache, query, weights, positions, metadata, *, sparse: bo
         or scale.shape not in ((tokens, 32, 4), (tokens, 32, 2, 2))
         or weights.shape != (tokens, 32)
     ):
+        _fallback(sparse, "unsupported query, scale or weights")
         return None
     page = req.cache.storage_block_size
     try:
         # The optional third view is the folded cache for CANN QSLI fallback.
         kv = page_view(source_cache[:2], page)
     except ValueError:
+        _fallback(sparse, "incompatible packed index cache")
         return None
     if kv.data_ptr() % 4 or scale.storage_offset() % 2:
+        _fallback(sparse, "unaligned cache or scale")
         return None
-    ops = _load_ops()
+    ops = _load_ops(sparse)
     if ops is None or (positions.device.type == "npu" and not _guard_indexer_kernels(sparse)):
         return None
+    if graph:
+        if not _capture_safe(sparse):
+            _fallback(sparse, "kernel does not declare capture support without parameter updates")
+            return None
+        # MRV2 recreates metadata between warmup and capture. Compare the
+        # fixed FI layout and options, not tensor identity or live lengths.
+        key = (kv.device, kv.shape, kv.stride(), tokens, req.cache.block_table.shape[1], req.topk)
+        if capturing and key not in ops.warmed:
+            _fallback(sparse, "no matching graph warmup")
+            return None
     wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(req.cache.qli_metadata))
-    visible, table, owners, capacity = _row_inputs(req, positions)
+    visible, table, owners, capacity = _row_inputs(req, positions, graph=graph)
     # Reinterpret the packed bytes, including four E8M0 exponents per head.
     data = q.contiguous().view(torch.int8).unsqueeze(1)
     sf = scale.contiguous().view(tokens, 1, 32, 4).view(torch.int16)
     w = weights.to(torch.bfloat16).contiguous()
     try:
         if sparse:
-            assert req.candidates is not None
-            compact = req.cache.indexer_compact_lens
-            assert compact is not None
-            # A metadata handle owns a snapshot of KV. Rebuild it on every call
-            # so reused buffer addresses cannot expose a previous forward.
+            blocks, compact = _sparse_inputs(req, visible)
+            # Capture preparation together with FIRST so replay gathers current
+            # KV, even when the addresses of the candidate buffers are unchanged.
             visible = visible.masked_fill(compact == 0, 0)
-            plan = ops.quant_sparse_lightning_indexer_metadata(
-                visible,
-                table,
-                owners,
-                page,
-                req.candidates[:, 0].contiguous(),
-                torch.int8,
-                _BLOCK_SIZE,
-                compact_lens=compact,
-            )
-            selected = ops.quant_sparse_lightning_indexer((data, sf), kv, w, plan, topk=req.topk)
+            plan = ops.prepare(visible, table, owners, page, blocks, torch.int8, _BLOCK_SIZE, compact_lens=compact)
+            selected = ops.select((data, sf), kv, w, plan, topk=req.topk)
         else:
-            plan = ops.quant_lightning_indexer_metadata(visible, table, owners, page, torch.int8, capacity)
-            selected, _, blocks, compact = ops.quant_lightning_indexer((data, sf), kv, w, plan, topk=req.topk)
+            plan = ops.prepare(visible, table, owners, page, torch.int8, capacity)
+            selected, _, blocks, compact = ops.select((data, sf), kv, w, plan, topk=req.topk)
     except NotImplementedError:
         # The wheel can further restrict supported shapes. Kernel failures propagate.
+        _fallback(sparse, "unsupported operator configuration")
         return None
     result = _compact(selected, visible, req.topk)
     if not sparse and req.is_candidate_source:
         _publish(req, blocks, compact, visible)
+    if capturing:
+        from vllm_ascend.compilation.updatable_graph import get_capture_resource
+
+        handles = get_capture_resource(_CapturedIndexers, _CapturedIndexers)
+        handles.calls.append((data, sf, kv, w, visible, table, owners, blocks, compact, plan, selected))
+    elif graph:
+        ops.warmed.add(key)
     return result

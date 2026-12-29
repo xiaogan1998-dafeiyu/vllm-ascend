@@ -223,6 +223,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     # Source and consumers look up the same index K metadata within a forward.
     # Keep token counts separate from the CANN candidate block counts.
     indexer_compact_lens: torch.Tensor | None = None
+    indexer_cann_candidates: torch.Tensor | None = None
+    indexer_graph_mode: bool = False
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -796,6 +798,7 @@ class AscendDSAV41Impl:
         if self.role.is_candidate_source:
             # Invalidate before any early return (including DeepSelect or an empty cache).
             read_metadata.indexer_compact_lens = None
+            read_metadata.indexer_cann_candidates = None
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -2100,6 +2103,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         self._build_qli_metadata(common, req, **kwargs)
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+        # Both the warmup and capture forwards can run with runtime mode NONE.
+        req.indexer_graph_mode = bool(kwargs.get("full_graph_mode", False))
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":

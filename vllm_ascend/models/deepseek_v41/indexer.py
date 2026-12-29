@@ -347,7 +347,7 @@ class DeepseekV41Indexer(nn.Module):
                             lengths = (selected >= 0).sum(dim=1, keepdim=True, dtype=torch.int32)
                         topk_lengths.copy_(lengths)
                     return selected, candidates
-            return self.packed_cache_ops.run_a5_indexer(
+            selected, candidate_out = self.packed_cache_ops.run_a5_indexer(
                 query,
                 weights,
                 positions,
@@ -366,6 +366,12 @@ class DeepseekV41Indexer(nn.Module):
                 quantized_query=quantized_query,
                 query_scale=query_scale,
             )
+            if self.use_flashinfer_indexer and is_candidate_source:
+                # Only a completed CANN source may supply candidates to FI.
+                # Defer conversion until a sparse layer actually uses FI.
+                source_metadata.indexer_compact_lens = None
+                source_metadata.indexer_cann_candidates = candidate_out
+            return selected, candidate_out
 
         if quantized_query is None:
             quantized_query, query_scale = self.quantize_query(query)
