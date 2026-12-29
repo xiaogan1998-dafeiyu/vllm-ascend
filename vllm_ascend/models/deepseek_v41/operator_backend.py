@@ -102,7 +102,7 @@ class DSV41OperatorBackend(DSV41PackedCacheOps, Protocol):
     def run_indexer(self, source_cache, query, weights, positions, metadata, *, sparse: bool) -> IndexerResult | None:
         return None
 
-    def run_compressor(self, attn, hidden_states, state_metadata) -> tuple[torch.Tensor, ...] | None:
+    def run_compressor(self, attn, hidden_states, state_metadata) -> torch.Tensor | None:
         return None
 
 
