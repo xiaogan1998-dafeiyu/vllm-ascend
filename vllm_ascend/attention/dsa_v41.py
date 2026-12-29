@@ -864,6 +864,7 @@ class AscendDSAV41Impl:
             positions,
             source_cache,
             read_metadata,
+            operator_backend=getattr(attn, "packed_cache_ops", None),
             quantized_query=prepared_indexer.quantized_query,
             query_scale=prepared_indexer.query_scale,
             is_candidate_source=self.role.is_candidate_source,

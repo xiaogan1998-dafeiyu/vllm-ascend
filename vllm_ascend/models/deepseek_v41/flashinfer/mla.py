@@ -6,7 +6,7 @@ import torch
 import torch_npu
 
 from ..cache_config import MLA_HEAD_DIM, MX_1B_SCALE_KV
-from ..operator_backend import BackendCapabilities, DSV41OperatorBackend
+from ..operator_backend import BackendCapabilities, DSV41OperatorBackend, IndexerRequest, IndexerResult
 from .runtime import SparseMLARuntime, load_sparse_mla
 
 
@@ -130,7 +130,7 @@ def qsmla(
 
 class FlashInferPackedCacheOps(DSV41OperatorBackend):
     kv_format = MX_1B_SCALE_KV
-    capabilities = BackendCapabilities(mla=True)
+    capabilities = BackendCapabilities(mla=True, qli=True, qsli=True)
     write_attention_cache = staticmethod(write_attention_cache)
 
     def __init__(self, config):
@@ -142,3 +142,10 @@ class FlashInferPackedCacheOps(DSV41OperatorBackend):
     def run_sparse_mla(self, q, *args, **kwargs) -> torch.Tensor:
         with self.runtime.execution(q.device):
             return qsmla(q, *args, **kwargs)
+
+    def run_indexer(
+        self, source_cache, query, weights, positions, metadata: IndexerRequest, *, sparse: bool
+    ) -> IndexerResult | None:
+        from .indexer import run_indexer
+
+        return run_indexer(source_cache, query, weights, positions, metadata, sparse=sparse)
