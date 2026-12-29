@@ -65,8 +65,14 @@ def validate_flashinfer_config(config: VllmConfig) -> None:
         or parallel.pipeline_parallel_size != 1
     ):
         raise ValueError("FLASHINFER_MLA_SPARSE_DSV41 currently requires PCP=DCP=PP=1")
-    if config.kv_transfer_config is not None:
-        raise ValueError("FLASHINFER_MLA_SPARSE_DSV41 requires local KV until peer formats are negotiated")
+    # Pull-mode MooncakeConnectorV2 validates exact per-layer block byte lengths
+    # during peer handshake, rejecting 544/320 vs 528/288 mismatches while
+    # allowing wire-compatible 528/288 peers (RFC #28718).
+    transfer = config.kv_transfer_config
+    if transfer is not None:
+        extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+        if getattr(transfer, "kv_connector", None) != "MooncakeConnectorV2" or extra.get("use_layerwise", False):
+            raise ValueError("FLASHINFER_MLA_SPARSE_DSV41 currently requires local KV or pull-mode MooncakeConnectorV2")
     speculative = getattr(config, "speculative_config", None)
     bounded_replay = getattr(config.cache_config, "swa_bounded_replay", False)
     load_sparse_mla(require_window_masks=bounded_replay or getattr(speculative, "method", None) == "dspark")

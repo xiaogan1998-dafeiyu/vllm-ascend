@@ -925,9 +925,10 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
         self.dtype = dtype
         self.block_size = block_size
         self.cache_config = cache_config
+        self._use_flashmla = bool(use_flashmla)
 
     def get_attn_backend(self):
-        if self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
+        if getattr(self, "_use_flashmla", False) or self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
             from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLASWABackend
 
             return FlashMLASWABackend

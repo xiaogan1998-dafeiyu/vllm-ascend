@@ -15,7 +15,12 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend import platform
 from vllm_ascend.models.deepseek_v41 import operator_backend
-from vllm_ascend.models.deepseek_v41.cache_config import resolve_packed_kv_format
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    BF16_SCALE_KV,
+    MX_1B_SCALE_KV,
+    is_e8m0_swa_cache_dtype,
+    resolve_packed_kv_format,
+)
 from vllm_ascend.models.deepseek_v41.flashinfer import mla, runtime
 
 
@@ -73,11 +78,20 @@ class TestFlashInferSelection(TestCase):
         self.assertEqual({name for name, enabled in vars(backend.capabilities).items() if enabled}, {"mla"})
         with self.assertRaises(FrozenInstanceError):
             backend.capabilities.qli = True
+        self.assertIsNone(backend.prepare_weights(None))
         self.assertIsNone(backend.run_prolog(None, None, None, None, None))
         self.assertIsNone(backend.run_epilogue(None, None, None, None))
         self.assertIsNone(backend.run_indexer(None, None, None, None, None, sparse=False))
         self.assertIsNone(backend.run_indexer(None, None, None, None, None, sparse=True))
         self.assertIsNone(backend.run_compressor(None, None, None))
+        self.assertTrue(is_e8m0_swa_cache_dtype(MX_1B_SCALE_KV.swa_cache_dtype))
+        self.assertTrue(is_e8m0_swa_cache_dtype("dsv41_flashmla_swa_fp8_e8m0"))
+        self.assertFalse(is_e8m0_swa_cache_dtype(BF16_SCALE_KV.swa_cache_dtype))
+        self.assertFalse(is_e8m0_swa_cache_dtype(None))
+        prolog_res = operator_backend.PrologResult(q_nope=torch.zeros(1), q_rope=torch.zeros(1))
+        self.assertIsNone(prolog_res.qr_out)
+        idx_res = operator_backend.IndexerResult(topk_indices=torch.zeros(1, dtype=torch.int32))
+        self.assertIsNone(idx_res.topk_lengths)
 
     def test_missing_catlass(self):
         with (
@@ -216,8 +230,21 @@ class TestFlashInferSelection(TestCase):
             with self.assertRaisesRegex(ValueError, "PCP=DCP=PP=1"):
                 runtime.validate_flashinfer_config(self.config)
             self.config.parallel_config.decode_context_parallel_size = 1
-            self.config.kv_transfer_config = object()
-            with self.assertRaisesRegex(ValueError, "local KV"):
+            self.config.kv_transfer_config = SimpleNamespace(kv_connector="AscendStoreConnector")
+            with self.assertRaisesRegex(ValueError, "MooncakeConnectorV2"):
+                runtime.validate_flashinfer_config(self.config)
+            self.config.kv_transfer_config = SimpleNamespace(
+                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": True}
+            )
+            with self.assertRaisesRegex(ValueError, "MooncakeConnectorV2"):
+                runtime.validate_flashinfer_config(self.config)
+            self.config.kv_transfer_config = SimpleNamespace(
+                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={}
+            )
+            with (
+                patch.object(runtime, "load_sparse_mla"),
+                patch.object(runtime, "find_spec", return_value=object()),
+            ):
                 runtime.validate_flashinfer_config(self.config)
 
 

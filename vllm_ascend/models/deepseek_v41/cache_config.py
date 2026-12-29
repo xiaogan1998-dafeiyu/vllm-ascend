@@ -85,6 +85,12 @@ MX_1B_SCALE_KV = DSV41PackedKVFormat(torch.uint8, "a5_mxfp8_e8m0_scale")
 FLASHMLA_SWA_BYTES = MX_1B_SCALE_KV.swa_bytes
 FLASHMLA_LONG_BYTES = MX_1B_SCALE_KV.long_bytes
 
+
+def is_e8m0_swa_cache_dtype(cache_dtype_str: str | None) -> bool:
+    """Match the shared 528B E8M0 SWA layout across canonical and legacy tags."""
+    return cache_dtype_str in (MX_1B_SCALE_KV.swa_cache_dtype, "dsv41_flashmla_swa_fp8_e8m0")
+
+
 # Single-head V4.1 caches in place_deepseek_v41_cache's layer-major pool are
 # byte-identical in LBNHC and LBHNC; keep LBNHC first as the default order.
 SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (

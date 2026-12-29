@@ -74,8 +74,8 @@ def qsmla(
 
     # Use device offsets on each invocation so mixed batches and replay use
     # the current per-request query lengths, including padded requests.
-    cu_q = swa.query_start_loc[: requests + 1].int().contiguous()
-    ori_lens = torch.maximum(swa.seq_lens[:requests].int(), cu_q[1:] - cu_q[:-1])
+    cu_q = swa.query_start_loc[: requests + 1].to(device=q.device).int().contiguous()
+    ori_lens = torch.maximum(swa.seq_lens[:requests].to(device=q.device).int(), cu_q[1:] - cu_q[:-1])
     cmp_table = cu_cmp = cmp_lens = indices = topk = None
     ratio = 1
     if cmp_kv is not None:
@@ -84,26 +84,26 @@ def qsmla(
             raise ValueError("FlashInfer compressed KV requires sparse indices")
         meta = metadata.attention
         ratio = meta.compress_ratio
-        cmp_table = meta.block_table[:requests].int().contiguous()
-        cmp_lens = meta.cache_seq_lens[:requests].int().contiguous()
+        cmp_table = meta.block_table[:requests].to(device=q.device).int().contiguous()
+        cmp_lens = meta.cache_seq_lens[:requests].to(device=q.device).int().contiguous()
         cu_cmp = _cumulative(cmp_lens)
         # The indexer compacts valid entries first. Never modify its shared
         # output buffer or send padding sentinels as physical cache accesses.
-        indices = compressed_indices[:tokens].reshape(tokens, -1).int()
-        limit = (metadata.positions[:tokens].reshape(tokens, 1) + 1) // ratio
+        indices = compressed_indices[:tokens].reshape(tokens, -1).to(device=q.device).int()
+        limit = (metadata.positions[:tokens].to(device=q.device).reshape(tokens, 1) + 1) // ratio
         indices = indices.masked_fill((indices < 0) | (indices >= limit), -1).contiguous()
         if compressed_lengths is not None:
-            topk = compressed_lengths[:tokens].reshape(tokens).int().clamp(0, indices.shape[1])
+            topk = compressed_lengths[:tokens].reshape(tokens).to(device=q.device).int().clamp(0, indices.shape[1])
 
     extra = {}
     if visible is not None:
-        extra["ori_topk_length"] = visible[:tokens].reshape(tokens, 1).int().contiguous()
+        extra["ori_topk_length"] = visible[:tokens].reshape(tokens, 1).to(device=q.device).int().contiguous()
     output, _ = op(
         q.contiguous(),
         ori_kv,
         cmp_kv,
         indices,
-        swa.block_table[:requests].int().contiguous(),
+        swa.block_table[:requests].to(device=q.device).int().contiguous(),
         cmp_table,
         cu_q,
         _cumulative(ori_lens),

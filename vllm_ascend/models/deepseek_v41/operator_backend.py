@@ -51,11 +51,33 @@ class DSV41PackedCacheOps(Protocol):
     ) -> torch.Tensor: ...
 
 
+@dataclass(frozen=True)
+class PrologResult:
+    """Outputs produced by an optional fused V4.1 MLA prolog backend (RFC #28718 WS-2)."""
+
+    q_nope: torch.Tensor
+    q_rope: torch.Tensor
+    qr_out: torch.Tensor | None = None
+    qr_fp8: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class IndexerResult:
+    """Outputs produced by an optional V4.1 sparse indexer backend (RFC #28718 WS-3)."""
+
+    topk_indices: torch.Tensor
+    topk_lengths: torch.Tensor | None = None
+
+
 class DSV41OperatorBackend(DSV41PackedCacheOps, Protocol):
     """Optional stages return None to keep their existing framework implementation."""
 
     kv_format: ClassVar[DSV41PackedKVFormat]
     capabilities: ClassVar[BackendCapabilities]
+
+    def prepare_weights(self, module) -> None:
+        """Optional load-time weight layout hook (e.g. FRACTAL_NZ to ND for WS-2)."""
+        return None
 
     def run_sparse_mla(
         self,
@@ -71,15 +93,13 @@ class DSV41OperatorBackend(DSV41PackedCacheOps, Protocol):
         compressed_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor: ...
 
-    def run_prolog(self, attn, hidden_states, positions, kv_cache, metadata) -> tuple[torch.Tensor, ...] | None:
+    def run_prolog(self, attn, hidden_states, positions, kv_cache, metadata) -> PrologResult | None:
         return None
 
     def run_epilogue(self, attn, attn_out, positions, metadata) -> torch.Tensor | None:
         return None
 
-    def run_indexer(
-        self, source_cache, query, weights, positions, metadata, *, sparse: bool
-    ) -> tuple[torch.Tensor, ...] | None:
+    def run_indexer(self, source_cache, query, weights, positions, metadata, *, sparse: bool) -> IndexerResult | None:
         return None
 
     def run_compressor(self, attn, hidden_states, state_metadata) -> tuple[torch.Tensor, ...] | None:
