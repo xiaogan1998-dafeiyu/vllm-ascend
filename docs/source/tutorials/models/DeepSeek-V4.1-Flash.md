@@ -321,7 +321,8 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     `--speculative-config` unless the wheel supports the corresponding
     window masks for bounded replay and DSpark.
 
-    This experimental backend requires local KV cache and a parallel size
+    This experimental backend supports local KV cache and pull-mode
+    `MooncakeConnectorV2` (`use_layerwise: false`), and requires a parallel size
     of 1 for prefill context, decode context, and pipeline parallelism.
     Leave the attention backend unset to keep the default behavior.
 
