@@ -249,8 +249,8 @@ class TestFlashInferIndexer(TestCase):
             torch.testing.assert_close(table[:, :129], self.meta.block_table[:2])
         self.fallback.assert_not_called()
 
-    def test_mixed_batch_preserves_request_and_row_order_across_sparse_chunks(self):
-        # One decode row followed by a prefill that spans two QSLI plans.
+    def test_mixed_batch_preserves_request_and_row_order(self):
+        # One decode row followed by two prefill rows from another request.
         self.meta.num_prefills = self.meta.num_decodes = 1
         self.meta.num_input_tokens = self.meta.num_actual_tokens = 3
         self.meta.query_start_loc = torch.tensor([0, 1, 3], dtype=torch.int32)
@@ -272,36 +272,23 @@ class TestFlashInferIndexer(TestCase):
         self.assertEqual(self.shared.candidate_lengths.tolist(), [[2], [2048], [2048]])
         expected = torch.full_like(indices, -1)
         expected[:, :2] = torch.tensor([[10, -1], [1, 16385], [2, 16386]])
-        self.ops.quant_sparse_lightning_indexer.side_effect = [expected[:2], expected[2:]]
-        with patch.object(fi, "_QSLI_CHUNK_ROWS", 2):
-            torch.testing.assert_close(self.select(24), expected)
+        self.ops.quant_sparse_lightning_indexer.return_value = expected
+        torch.testing.assert_close(self.select(24), expected)
         self.assertEqual(self.shared.topk_lengths.tolist(), [[1], [2], [2]])
-        plans = self.ops.quant_sparse_lightning_indexer_metadata.call_args_list
-        self.assertEqual([p.args[0].tolist() for p in plans], [[11, 16386], [16387]])
-        self.assertEqual([p.args[2].tolist() for p in plans], [[0, 1], [1]])
-        torch.testing.assert_close(torch.cat([p.args[1] for p in plans])[:, :129], self.meta.block_table[[0, 1, 1]])
-        torch.testing.assert_close(torch.cat([p.args[4] for p in plans]), blocks)
-        torch.testing.assert_close(torch.cat([p.kwargs["compact_lens"] for p in plans]), compact)
-        calls = self.ops.quant_sparse_lightning_indexer.call_args_list
-        torch.testing.assert_close(
-            torch.cat([c.args[0][0] for c in calls])[:, 0].view(torch.uint8), self.prepared.query
-        )
-        torch.testing.assert_close(
-            torch.cat([c.args[0][1] for c in calls])[:, 0].view(torch.uint8), self.prepared.query_scale
-        )
-        torch.testing.assert_close(torch.cat([c.args[2] for c in calls]), self.prepared.weights.bfloat16())
+        self.ops.quant_sparse_lightning_indexer_metadata.assert_called_once()
+        plan = self.ops.quant_sparse_lightning_indexer_metadata.call_args
+        visible, table, owners, _, candidates, _, _ = plan.args
+        self.assertEqual(visible.tolist(), [11, 16386, 16387])
+        self.assertEqual(owners.tolist(), [0, 1, 1])
+        torch.testing.assert_close(table[:, :129], self.meta.block_table[[0, 1, 1]])
+        torch.testing.assert_close(candidates, blocks)
+        torch.testing.assert_close(plan.kwargs["compact_lens"], compact)
+        self.ops.quant_sparse_lightning_indexer.assert_called_once()
+        (q, sf), _, weights, _ = self.ops.quant_sparse_lightning_indexer.call_args.args
+        torch.testing.assert_close(q[:, 0].view(torch.uint8), self.prepared.query)
+        torch.testing.assert_close(sf[:, 0].view(torch.uint8), self.prepared.query_scale)
+        torch.testing.assert_close(weights, self.prepared.weights.bfloat16())
         self.fallback.assert_not_called()
-
-    def test_sparse_unsupported_later_chunk_falls_back_for_whole_batch(self):
-        previous = self.select(20).clone()
-        lengths = self.shared.topk_lengths.clone()
-        self.ops.quant_sparse_lightning_indexer.side_effect = [torch.zeros_like(previous[:1]), NotImplementedError]
-        with patch.object(fi, "_QSLI_CHUNK_ROWS", 1):
-            self.select(24)
-        self.fallback.assert_called_once()
-        self.assertEqual(self.fallback.call_args.kwargs["candidate_lengths"].tolist(), [[2], [2048]])
-        torch.testing.assert_close(self.shared.topk_indices, previous)
-        torch.testing.assert_close(self.shared.topk_lengths, lengths)
 
     def test_c2_multiple_queries_short_capacity(self):
         self.meta.storage_block_size = 64

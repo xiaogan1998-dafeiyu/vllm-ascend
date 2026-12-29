@@ -24,9 +24,6 @@ if TYPE_CHECKING:
 _BLOCKS = 2048
 _BLOCK_SIZE = 8
 _KV_ALIGNMENT = 16384
-# A QSLI plan owns roughly 1 MiB of KV per row, even for short contexts.
-# Bound the live snapshot to one group within the fused planner's row limit.
-_QSLI_CHUNK_ROWS = 384
 
 
 @dataclass(frozen=True)
@@ -246,27 +243,20 @@ def run_indexer(source_cache, query, weights, positions, metadata, *, sparse: bo
             assert req.candidates is not None
             compact = req.cache.indexer_compact_lens
             assert compact is not None
+            # A metadata handle owns a snapshot of KV. Rebuild it on every call
+            # so reused buffer addresses cannot expose a previous forward.
             visible = visible.masked_fill(compact == 0, 0)
-            chunks = []
-            for start in range(0, tokens, _QSLI_CHUNK_ROWS):
-                rows = slice(start, start + _QSLI_CHUNK_ROWS)
-                plan = ops.quant_sparse_lightning_indexer_metadata(
-                    visible[rows],
-                    table[rows],
-                    owners[rows],
-                    page,
-                    req.candidates[rows, 0].contiguous(),
-                    torch.int8,
-                    _BLOCK_SIZE,
-                    compact_lens=compact[rows],
-                )
-                chunks.append(
-                    ops.quant_sparse_lightning_indexer((data[rows], sf[rows]), kv, w[rows], plan, topk=req.topk)
-                )
-                # Release the snapshot before building the next plan. Only
-                # publish Top-K once every chunk has completed successfully.
-                del plan
-            selected = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+            plan = ops.quant_sparse_lightning_indexer_metadata(
+                visible,
+                table,
+                owners,
+                page,
+                req.candidates[:, 0].contiguous(),
+                torch.int8,
+                _BLOCK_SIZE,
+                compact_lens=compact,
+            )
+            selected = ops.quant_sparse_lightning_indexer((data, sf), kv, w, plan, topk=req.topk)
         else:
             plan = ops.quant_lightning_indexer_metadata(visible, table, owners, page, torch.int8, capacity)
             selected, _, blocks, compact = ops.quant_lightning_indexer((data, sf), kv, w, plan, topk=req.topk)
