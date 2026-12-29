@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
+from importlib.metadata import version
 from inspect import signature
 from typing import TYPE_CHECKING
 
@@ -51,6 +52,38 @@ def _load_ops():
         logger.warning("FlashInfer QLI/QSLI unavailable, using the A5 indexer: %s", exc)
         return None
     return ops
+
+
+@cache
+def _guard_indexer_kernels(sparse: bool) -> bool:
+    """Install the MLA runtime's per-artifact lock on local indexer kernels once."""
+    # TODO(#28718): Remove this when CATLASS serializes concurrent JIT cache
+    # writes. Ranks compiling the same kernel otherwise unlink each other's
+    # extern depfiles. The public runners lazily import several kernel modules.
+    if sparse:
+        operator = "quant_sparse_lightning_indexer"
+        modules = ("_reference_sparse_metadata_tla", "kernels", "_deepselect_reference_tla", "_restore_tla")
+    else:
+        operator = "quant_lightning_indexer"
+        modules = ("_pack", "_score", "_select")
+
+    try:
+        from catlass.dsl import TlaJitFunction
+
+        from .runtime import _guard_mla_kernels
+
+        if version("ascend-catlass") != "2.3.0":
+            logger.warning("FlashInfer indexer JIT locking requires ascend-catlass==2.3.0, using the A5 indexer")
+            return False
+        prefix = f"flashinfer.catlass_dsl.models.deepseek_v4_1.{operator}"
+        kernels = [import_module(f"{prefix}.{name}") for name in modules]
+    except (ImportError, OSError) as exc:
+        logger.warning("FlashInfer %s JIT kernels unavailable, using the A5 indexer: %s", operator, exc)
+        return False
+
+    for module in kernels:
+        _guard_mla_kernels(module, TlaJitFunction)
+    return True
 
 
 def _in_capture(device):
@@ -195,7 +228,7 @@ def run_indexer(source_cache, query, weights, positions, metadata, *, sparse: bo
     if kv.data_ptr() % 4 or scale.storage_offset() % 2:
         return None
     ops = _load_ops()
-    if ops is None:
+    if ops is None or (positions.device.type == "npu" and not _guard_indexer_kernels(sparse)):
         return None
     wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(req.cache.qli_metadata))
     visible, table, owners, capacity = _row_inputs(req, positions)

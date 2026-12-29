@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """CPU contract tests from V4.1 selection to the FlashInfer function boundary."""
 
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -11,6 +12,56 @@ import torch
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.models.deepseek_v41.flashinfer import indexer as fi
 from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+
+class TestIndexerJitGuard(TestCase):
+    def setUp(self):
+        fi._guard_indexer_kernels.cache_clear()
+        self.addCleanup(fi._guard_indexer_kernels.cache_clear)
+        self.guard = Mock()
+        self.jit = type("Jit", (), {})
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
+            patch.dict(
+                "sys.modules",
+                {
+                    "catlass.dsl": SimpleNamespace(TlaJitFunction=self.jit),
+                    f"{fi.__package__}.runtime": SimpleNamespace(_guard_mla_kernels=self.guard),
+                },
+            )
+        )
+        self.version = stack.enter_context(patch.object(fi, "version", return_value="2.3.0"))
+        self.load = stack.enter_context(patch.object(fi, "import_module", side_effect=lambda name: name))
+
+    def test_protects_lazy_kernels_once_per_operator(self):
+        prefix = "flashinfer.catlass_dsl.models.deepseek_v4_1"
+        for sparse, operator, modules in (
+            (False, "quant_lightning_indexer", ("_pack", "_score", "_select")),
+            (
+                True,
+                "quant_sparse_lightning_indexer",
+                ("_reference_sparse_metadata_tla", "kernels", "_deepselect_reference_tla", "_restore_tla"),
+            ),
+        ):
+            self.guard.reset_mock()
+            self.assertTrue(fi._guard_indexer_kernels(sparse))
+            self.assertTrue(fi._guard_indexer_kernels(sparse))
+            self.assertEqual(
+                [call.args for call in self.guard.call_args_list],
+                [(f"{prefix}.{operator}.{name}", self.jit) for name in modules],
+            )
+
+    def test_missing_kernel_does_not_install_partial_guard(self):
+        self.load.side_effect = [object(), ImportError("missing score kernel")]
+        self.assertFalse(fi._guard_indexer_kernels(False))
+        self.guard.assert_not_called()
+
+    def test_unverified_catlass_version_does_not_load_kernels(self):
+        self.version.return_value = "2.4.0"
+        self.assertFalse(fi._guard_indexer_kernels(True))
+        self.load.assert_not_called()
+        self.guard.assert_not_called()
 
 
 class TestFlashInferIndexer(TestCase):
