@@ -68,6 +68,12 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.use_flashinfer_indexer = False
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if self.packed_cache_ops is not None and getattr(attention_config, "backend", None) is not None:
+            from .operator_backend import uses_flashinfer
+
+            self.use_flashinfer_indexer = uses_flashinfer(vllm_config)
         self.compress_ratio = compress_ratio
         self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
@@ -270,7 +276,7 @@ class DeepseekV41Indexer(nn.Module):
         quantized_query=None,
         query_scale=None,
     ):
-        """Run QLI V2 on paged INT8 K; candidates are block IDs, not positions.
+        """Select sparse indices on paged K. Candidates are block IDs, not positions.
 
         Source and consumer share [tokens, 1, candidate_topk_blocks] INT32
         block IDs only within this forward. Query quantization and position
@@ -304,7 +310,44 @@ class DeepseekV41Indexer(nn.Module):
             return selected, candidates
 
         if self.packed_cache_ops is not None:
-            return self.packed_cache_ops.run_a5_indexer(
+            if quantized_query is not None and query_scale is None:
+                raise ValueError("A packed A5 indexer query requires query_scale")
+            if self.use_flashinfer_indexer:
+                from .flashinfer.indexer import IndexerRequest, run_indexer
+
+                # Direct select() callers can supply an unpacked query. Use
+                # the same MXFP4 quantizer as A5 and reuse its output on fallback.
+                if quantized_query is None:
+                    quantized_query, query_scale = self.quantize_query(query)
+                request = IndexerRequest(
+                    cache=source_metadata,
+                    topk=topk,
+                    compress_ratio=self.compress_ratio,
+                    is_candidate_source=is_candidate_source,
+                    candidate_block_size=candidate_block_size,
+                    candidate_topk_blocks=candidate_topk_blocks,
+                    candidates=candidates,
+                    candidate_lengths=candidate_lengths,
+                )
+                result = run_indexer(
+                    source_cache,
+                    (quantized_query, query_scale),
+                    weights,
+                    positions,
+                    request,
+                    sparse=uses_candidate_filter,
+                )
+                if result is not None:
+                    selected = result.topk_indices
+                    if indices_output is not None:
+                        selected = indices_output.copy_(selected)
+                    if topk_lengths is not None:
+                        lengths = result.topk_lengths
+                        if lengths is None:
+                            lengths = (selected >= 0).sum(dim=1, keepdim=True, dtype=torch.int32)
+                        topk_lengths.copy_(lengths)
+                    return selected, candidates
+            selected, candidate_out = self.packed_cache_ops.run_a5_indexer(
                 query,
                 weights,
                 positions,
@@ -323,6 +366,12 @@ class DeepseekV41Indexer(nn.Module):
                 quantized_query=quantized_query,
                 query_scale=query_scale,
             )
+            if self.use_flashinfer_indexer and is_candidate_source:
+                # Only a completed CANN source may supply candidates to FI.
+                # Defer conversion until a sparse layer actually uses FI.
+                source_metadata.indexer_compact_lens = None
+                source_metadata.indexer_cann_candidates = candidate_out
+            return selected, candidate_out
 
         if quantized_query is None:
             quantized_query, query_scale = self.quantize_query(query)
